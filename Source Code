@@ -1,0 +1,153 @@
+# -*- coding: utf-8 -*-
+import arcpy
+import os
+
+class Toolbox(object):
+    def __init__(self):
+        self.label = "Merge Polygons Toolbox"
+        self.alias = "mergepolygons"
+        self.tools = [MergePolygons]
+
+class MergePolygons(object):
+    def __init__(self):
+        self.label = "Merge Polygons from GDBs in Folder(s)"
+        self.description = "Recursively scans selected folder(s) for .gdb files, merges all polygon feature classes, and reports total polygon count."
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        params = []
+
+        # 0 - Input Folder(s) containing GDBs (multi-value)
+        param0 = arcpy.Parameter(
+            displayName="Input Folder(s) (Containing GDBs)",
+            name="input_folders",
+            datatype="DEFolder",
+            parameterType="Required",
+            direction="Input",
+            multiValue=True
+        )
+        params.append(param0)
+
+        # 1 - Output Geodatabase
+        param1 = arcpy.Parameter(
+            displayName="Output Geodatabase",
+            name="output_gdb",
+            datatype="DEWorkspace",
+            parameterType="Required",
+            direction="Input"
+        )
+        param1.filter.list = ["Local Database"]
+        params.append(param1)
+
+        # 2 - Output Feature Class Name
+        param2 = arcpy.Parameter(
+            displayName="Output Feature Class Name",
+            name="output_fc_name",
+            datatype="GPString",
+            parameterType="Required",
+            direction="Input"
+        )
+        params.append(param2)
+
+        # 3 - Derived Output Feature Class (for display)
+        param3 = arcpy.Parameter(
+            displayName="Merged Output Feature Class",
+            name="output_fc",
+            datatype="DEFeatureClass",
+            parameterType="Derived",
+            direction="Output"
+        )
+        params.append(param3)
+
+        return params
+
+    def execute(self, parameters, messages):
+        input_folders = parameters[0].valueAsText.split(";")
+        output_gdb = parameters[1].valueAsText
+        output_fc_name = parameters[2].valueAsText
+        output_fc = os.path.join(output_gdb, output_fc_name)
+
+        arcpy.env.overwriteOutput = True
+        total_polygon_count = 0
+        fc_count = 0
+        gdb_count = 0
+        first = True
+
+        # Recursively find all .gdb folders in input folders
+        def get_all_gdbs_from_folders(folder_list):
+            gdb_paths = []
+            for folder in folder_list:
+                folder = folder.strip().strip('"').strip("'")  # Strip both double and single quotes
+                messages.addMessage("[INFO] Scanning folder recursively: {}".format(folder))
+                if not os.path.exists(folder):
+                    messages.addWarningMessage("[WARNING] Folder does not exist: {}".format(folder))
+                    continue
+
+                for root, dirs, files in os.walk(folder):
+                    for d in dirs:
+                        if d.endswith(".gdb"):
+                            gdb_full = os.path.join(root, d)
+                            messages.addMessage("[FOUND GDB] {}".format(gdb_full))
+                            gdb_paths.append(gdb_full)
+
+            messages.addMessage("[DEBUG] Total GDBs found: {}".format(len(gdb_paths)))
+            return gdb_paths
+
+        def get_polygon_fcs(gdb_path):
+            arcpy.env.workspace = gdb_path
+            fcs = arcpy.ListFeatureClasses()
+            polygon_fcs = []
+            if not fcs:
+                messages.addMessage("[INFO] No feature classes found in: {}".format(gdb_path))
+            for fc in fcs:
+                try:
+                    desc = arcpy.Describe(fc)
+                    if desc.shapeType == "Polygon":
+                        polygon_fcs.append(fc)
+                except:
+                    continue
+            return polygon_fcs
+
+        # Step 1: Find all GDBs
+        gdbs_found = get_all_gdbs_from_folders(input_folders)
+        if not gdbs_found:
+            messages.addWarningMessage("[WARNING] No .gdb files found in the selected folders.")
+            return
+
+        # Step 2: Process each GDB
+        for gdb in gdbs_found:
+            if not arcpy.Exists(gdb):
+                messages.addWarningMessage("[WARNING] GDB not found or invalid: {}".format(gdb))
+                continue
+
+            messages.addMessage("[GDB] Processing: {}".format(gdb))
+            gdb_count += 1
+
+            try:
+                polygon_fcs = get_polygon_fcs(gdb)
+                fc_count += len(polygon_fcs)
+
+                for fc in polygon_fcs:
+                    fc_path = os.path.join(gdb, fc)
+                    count = int(arcpy.GetCount_management(fc_path)[0])
+                    total_polygon_count += count
+
+                    if first:
+                        arcpy.CopyFeatures_management(fc_path, output_fc)
+                        messages.addMessage("[CREATED] Output feature class from: {}".format(fc))
+                        first = False
+                    else:
+                        arcpy.Append_management(fc_path, output_fc, "NO_TEST")
+                        messages.addMessage("[APPENDED] {} ({} polygons)".format(fc, count))
+
+            except Exception as e:
+                messages.addWarningMessage("[WARNING] Failed to process {}: {}".format(gdb, str(e)))
+
+        # Final summary
+        messages.addMessage("\n=== Merge Summary ===")
+        messages.addMessage("GDBs processed: {}".format(gdb_count))
+        messages.addMessage("Polygon feature classes merged: {}".format(fc_count))
+        messages.addMessage("TOTAL polygons merged: {}".format(total_polygon_count))
+        messages.addMessage("Output feature class: {}".format(output_fc if fc_count else "None"))
+
+        parameters[3].value = output_fc if fc_count else ""
